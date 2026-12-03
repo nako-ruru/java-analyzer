@@ -131,6 +131,88 @@ allprojects { p ->
                         } catch (Throwable ignored) {
                         }
                     }
+                    // AGP 9 removed bootClasspath/applicationVariants/libraryVariants, so the
+                    // legacy variant walk above yields nothing. Fall back to the JavaCompile
+                    // tasks: their classpath carries the dependency jars plus android.jar, and
+                    // their source tree still exposes the generated roots.
+                    if (cpAll.isEmpty()) {
+                        def mainTasks = []
+                        try {
+                            mainTasks = p.tasks.withType(JavaCompile).toList().findAll { t ->
+                                !t.name.contains('Test')
+                            }
+                        } catch (Throwable ignored) {}
+                        mainTasks.each { t ->
+                            try { t.classpath.files.each { cpAll << it.absolutePath } } catch (Throwable ignored) {}
+                        }
+                        // Regular source roots from the android sourceSets (main, build types,
+                        // flavors); test sets are useless for navigation.
+                        try {
+                            androidExtension.sourceSets.each { ss ->
+                                if (ss.name.toLowerCase().contains('test')) return
+                                ss.java.srcDirs.each { srcDirsAll << it.absolutePath }
+                            }
+                        } catch (Throwable ignored) {}
+                        // Same generated-root derivation as the variant walk above: the first
+                        // task that yields any wins, so a class is declared only once.
+                        mainTasks.each { t ->
+                            if (generatedTaken) return
+                            def before = srcDirsAll.size()
+                            try {
+                                t.source.files.each { f ->
+                                    def path = f.absolutePath
+                                    if (!path.startsWith(buildDir) || !path.endsWith('.java')) return
+                                    def root = javaAnalyzerSourceRootOf(f)
+                                    if (root != null && root.isDirectory()) srcDirsAll << root.absolutePath
+                                }
+                            } catch (Throwable ignored) {}
+                            generatedTaken = srcDirsAll.size() > before
+                        }
+                        // Some modules (libraries in particular) keep android.jar out of the
+                        // javac classpath under AGP 9; take it from the SDK layout instead.
+                        if (!cpAll.any { it.endsWith('android.jar') }) {
+                            try {
+                                def sdkDir = null
+                                try {
+                                    def ac = p.extensions.findByName('androidComponents')
+                                    def sd = ac?.sdkComponents?.sdkDirectory?.get()
+                                    if (sd != null) sdkDir = (sd instanceof File) ? sd : sd.asFile
+                                } catch (Throwable ignored) {}
+                                if (sdkDir == null) {
+                                    try {
+                                        def lp = p.rootProject.file('local.properties')
+                                        if (lp.isFile()) {
+                                            def props = new Properties()
+                                            lp.withInputStream { props.load(it) }
+                                            def v = props.getProperty('sdk.dir')
+                                            if (v != null) sdkDir = new File(v)
+                                        }
+                                    } catch (Throwable ignored) {}
+                                }
+                                if (sdkDir == null) {
+                                    def env = System.getenv('ANDROID_HOME') ?: System.getenv('ANDROID_SDK_ROOT')
+                                    if (env != null && !env.isEmpty()) sdkDir = new File(env)
+                                }
+                                def cs = androidExtension.compileSdk
+                                if (sdkDir != null && cs != null) {
+                                    def platforms = new File(sdkDir, 'platforms')
+                                    def dir = null
+                                    def exact = new File(platforms, "android-${cs}")
+                                    if (exact.isDirectory()) {
+                                        dir = exact
+                                    } else if (platforms.isDirectory()) {
+                                        dir = platforms.listFiles()?.find { f ->
+                                            f.isDirectory() && f.name.matches("android-" + cs + "(\\.\\d+)?")
+                                        }
+                                    }
+                                    if (dir != null) {
+                                        def jar = new File(dir, 'android.jar')
+                                        if (jar.isFile()) cpAll << jar.absolutePath
+                                    }
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    }
                     // Fallback source dirs from the well-known AGP layout when variant sourceSets
                     // did not yield anything.
                     if (srcDirsAll.isEmpty()) {
